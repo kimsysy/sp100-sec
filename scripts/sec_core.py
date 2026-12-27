@@ -1,0 +1,238 @@
+import re, time, json, datetime as dt
+import requests
+
+HEADERS = ['티커', 'CIK', '최근 분기말', '공시 종류', '공시일',
+  'TTM 매출', 'TTM 영업이익', 'TTM 순이익', 'TTM 희석 EPS',
+  '최근 분기 매출', '전년 동기 매출', '희석 주식 수(최근 분기)', '희석 주식 수(1년 전)',
+  '자기자본', '현금+단기투자', '총차입금', 'TTM 영업현금흐름', 'TTM 설비투자',
+  '갱신 시각', '메모']
+
+# 같은 항목을 회사마다 다른 태그로 공시하므로 후보를 여러 개 둠(가장 최근 기간이 있는 태그 사용)
+TAGS = {
+  'revenue': ['Revenues', 'RevenueFromContractWithCustomerExcludingAssessedTax',
+    'RevenueFromContractWithCustomerIncludingAssessedTax', 'SalesRevenueNet',
+    'RevenuesNetOfInterestExpense'],
+  'opInc': ['OperatingIncomeLoss'],
+  'netInc': ['NetIncomeLoss', 'NetIncomeLossAvailableToCommonStockholdersBasic', 'ProfitLoss'],
+  'eps': ['EarningsPerShareDiluted', 'EarningsPerShareBasicAndDiluted'],
+  'dilShares': ['WeightedAverageNumberOfDilutedSharesOutstanding'],
+  'equity': ['StockholdersEquity', 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest'],
+  'cash': ['CashAndCashEquivalentsAtCarryingValue', 'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents'],
+  'stInv': ['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'AvailableForSaleSecuritiesDebtSecuritiesCurrent'],
+  'debtTotal': ['LongTermDebt', 'DebtLongtermAndShorttermCombinedAmount'],
+  'debtNoncur': ['LongTermDebtNoncurrent'],
+  'debtCur': ['LongTermDebtCurrent'],
+  'cp': ['CommercialPaper', 'ShortTermBorrowings'],
+  'ocf': ['NetCashProvidedByUsedInOperatingActivities',
+    'NetCashProvidedByUsedInOperatingActivitiesContinuingOperations'],
+  'capex': ['PaymentsToAcquirePropertyPlantAndEquipment', 'PaymentsToAcquireProductiveAssets'],
+}
+TICKER_ALIAS = {'BRK.B': 'BRK-B', 'BNY': 'BK'}   # SEC 표기와 시트 표기가 다른 경우
+PER_SHARE_DIVISOR = {'BRK.B': 1500}              # 버크셔: A주 1주 = B주 1,500주
+
+
+def days(a, b):
+    return (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days
+
+def dur(f):
+    return days(f['start'], f['end']) + 1 if f.get('start') else None
+
+def pick_series(facts, tags, unit):
+    g = (facts.get('facts') or {}).get('us-gaap') or {}
+    best, best_end = [], ''
+    for tag in tags:
+        u = (g.get(tag) or {}).get('units', {}).get(unit)
+        if not u:
+            continue
+        by_key = {}
+        for f in u:
+            if not re.match(r'^10-[KQ]', f.get('form') or ''):
+                continue
+            key = (f.get('start') or '') + '|' + f['end']
+            if key not in by_key or f['filed'] > by_key[key]['filed']:
+                by_key[key] = f
+        lst = list(by_key.values())
+        max_end = max((f['end'] for f in lst), default='')
+        if max_end > best_end:
+            best, best_end = lst, max_end
+    return best
+
+def latest_filing(lst):
+    if not lst:
+        return None
+    f = max(lst, key=lambda x: (x['end'], x['filed']))
+    return {'end': f['end'], 'form': f['form'], 'filed': f['filed']}
+
+def flow_ttm(lst):
+    flows = [f for f in lst if f.get('start')]
+    if not flows:
+        return None
+    end = max(f['end'] for f in flows)
+    at_end = [f for f in flows if f['end'] == end and dur(f) <= 380]
+    if not at_end:
+        return None
+    ytd = max(at_end, key=dur)
+    d = dur(ytd)
+    if d >= 340:
+        return {'val': ytd['val'], 'end': end}
+    annual = next((f for f in flows if 340 <= dur(f) <= 380 and abs(days(f['end'], ytd['start'])) <= 10), None)
+    prior = next((f for f in flows if abs(days(f['end'], end) - 365) <= 14 and abs(dur(f) - d) <= 14), None)
+    if not annual or not prior:
+        return None
+    return {'val': ytd['val'] + annual['val'] - prior['val'], 'end': end}
+
+def quarter_value(lst, end):
+    flows = [f for f in lst if f.get('start')]
+    q = next((f for f in flows if f['end'] == end and 75 <= dur(f) <= 105), None)
+    if q:
+        return q['val']
+    a = next((f for f in flows if f['end'] == end and 340 <= dur(f) <= 380), None)
+    if not a:
+        return None
+    nine = next((f for f in flows if f['start'] == a['start'] and 255 <= dur(f) <= 285), None)
+    return a['val'] - nine['val'] if nine else None
+
+def quarter_growth(lst):
+    flows = [f for f in lst if f.get('start')]
+    if not flows:
+        return None
+    end = max(f['end'] for f in flows)
+    now = quarter_value(lst, end)
+    if now is None:
+        return None
+    prev = None
+    for e in sorted({f['end'] for f in flows}):
+        if abs(days(e, end) - 365) <= 14:
+            v = quarter_value(lst, e)
+            if v is not None:
+                prev = v
+                break
+    return {'now': now, 'prev': prev}
+
+def share_change(lst):
+    flows = [f for f in lst if f.get('start')]
+    if not flows:
+        return None
+    def pick(e):
+        c = [f for f in flows if f['end'] == e]
+        q = next((f for f in c if 75 <= dur(f) <= 105), None)
+        if q:
+            return q['val']
+        a = next((f for f in c if dur(f) >= 340), None)
+        return a['val'] if a else None
+    end = max(f['end'] for f in flows)
+    now = pick(end)
+    if now is None:
+        return None
+    pe = next((e for e in sorted({f['end'] for f in flows}) if abs(days(e, end) - 365) <= 14), None)
+    return {'now': now, 'prev': pick(pe) if pe else None}
+
+def instant_latest(lst):
+    inst = [f for f in lst if not f.get('start')]
+    if not inst:
+        return None
+    f = max(inst, key=lambda x: x['end'])
+    return {'val': f['val'], 'end': f['end']}
+
+def instant_at(lst, end):
+    if not end:
+        return None
+    f = next((x for x in lst if not x.get('start') and x['end'] == end), None)
+    return {'val': f['val'], 'end': f['end']} if f else None
+
+def now_str():
+    return dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).strftime('%Y-%m-%d %H:%M')
+
+def blank_row(t, memo):
+    r = [''] * len(HEADERS)
+    r[0], r[18], r[19] = t, now_str(), memo
+    return r
+
+def build_row(ticker, cik, facts):
+    div = PER_SHARE_DIVISOR.get(ticker, 1)
+    notes = []
+    ps = lambda k, unit='USD': pick_series(facts, TAGS[k], unit)
+    rev = ps('revenue')
+    latest = latest_filing(rev if rev else ps('netInc'))
+    if not latest:
+        return blank_row(ticker, '매출·순이익 공시를 찾지 못함')
+    rev_t = flow_ttm(rev)
+    op_t = flow_ttm(ps('opInc'))
+    ni_t = flow_ttm(ps('netInc'))
+    eps_t = flow_ttm(ps('eps', 'USD/shares'))
+    ocf_t = flow_ttm(ps('ocf'))
+    cap_t = flow_ttm(ps('capex'))
+    q = quarter_growth(rev)
+    sh = share_change(ps('dilShares', 'shares'))
+    eq = instant_latest(ps('equity'))
+    cash = instant_latest(ps('cash'))
+    st = instant_at(ps('stInv'), cash and cash['end'])
+    debt = instant_latest(ps('debtTotal'))
+    if not debt:
+        nc = instant_latest(ps('debtNoncur'))
+        cu = nc and instant_at(ps('debtCur'), nc['end'])
+        if nc:
+            debt = {'val': nc['val'] + (cu['val'] if cu else 0), 'end': nc['end']}
+    cp = debt and instant_at(ps('cp'), debt['end'])
+
+    if rev_t and rev_t['end'] != latest['end']:
+        notes.append('매출 TTM 기준일 ' + rev_t['end'])
+    if not op_t:
+        notes.append('영업이익 태그 없음')
+    if not debt:
+        notes.append('차입금 태그 없음')
+    if eps_t and div != 1:
+        eps_t = {'val': eps_t['val'] / div, 'end': eps_t['end']}
+    shares = {'now': sh['now'] * div, 'prev': sh['prev'] * div if sh['prev'] else ''} if sh else None
+    v = lambda x: x['val'] if x else ''
+    return [
+        ticker, cik, latest['end'], latest['form'], latest['filed'],
+        v(rev_t), v(op_t), v(ni_t), v(eps_t),
+        q['now'] if q else '', q['prev'] if q and q['prev'] is not None else '',
+        shares['now'] if shares else '', shares['prev'] if shares else '',
+        v(eq), cash['val'] + (st['val'] if st else 0) if cash else '',
+        debt['val'] + (cp['val'] if cp else 0) if debt else '',
+        v(ocf_t), v(cap_t), now_str(), '; '.join(notes),
+    ]
+
+
+def make_session(email):
+    s = requests.Session()
+    s.headers.update({'User-Agent': f'Student valuation research {email}',
+                      'Accept-Encoding': 'gzip, deflate'})
+    return s
+
+def fetch_json(s, url):
+    code, body = 0, ''
+    for attempt in range(3):
+        r = s.get(url, timeout=30)
+        code = r.status_code
+        if code == 200:
+            return r.json()
+        if code == 404:
+            raise RuntimeError('SEC 자료 없음(404)')
+        body = re.sub(r'\s+', ' ', r.text[:150])
+        time.sleep(1 + attempt)
+    raise RuntimeError(f'SEC 응답 실패 {code} {url.split("/")[2]} {body}')
+
+def load_cik_map(s):
+    data = fetch_json(s, 'https://www.sec.gov/files/company_tickers.json')
+    return {str(v['ticker']).upper(): v['cik_str'] for v in data.values()}
+
+def collect(tickers, email, log=print):
+    s = make_session(email)
+    cik_map = load_cik_map(s)
+    rows = []
+    for i, t in enumerate(tickers, 1):
+        try:
+            cik = cik_map.get(TICKER_ALIAS.get(t, t).upper())
+            if not cik:
+                raise RuntimeError('SEC 티커 목록에 없음')
+            facts = fetch_json(s, f'https://data.sec.gov/api/xbrl/companyfacts/CIK{int(cik):010d}.json')
+            row = build_row(t, cik, facts)
+        except Exception as e:
+            row = blank_row(t, f'오류: {e}')
+        rows.append(row)
+        log(f'{i:3d}/{len(tickers)} {t:6s} {row[2] or ""} {row[19]}')
+        time.sleep(0.15)  # SEC 한도(초당 10회)보다 천천히
+    return rows
