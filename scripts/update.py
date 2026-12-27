@@ -12,7 +12,7 @@ from sec_core import HEADERS, collect, now_str  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 EMAIL = os.environ.get('SEC_EMAIL') or 'contact@example.com'
-YF_ALIAS = {'BRK.B': 'BRK-B', 'BNY': 'BK'}
+YF_ALIAS = {'BRK.B': 'BRK-B'}
 EST_HEADERS = ['티커', '선행 EPS', '평균 목표주가', '목표가 애널리스트 수', '연간 배당금', '갱신 시각', '메모']
 
 

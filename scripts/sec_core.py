@@ -19,15 +19,16 @@ TAGS = {
   'equity': ['StockholdersEquity', 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest'],
   'cash': ['CashAndCashEquivalentsAtCarryingValue', 'CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents'],
   'stInv': ['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'AvailableForSaleSecuritiesDebtSecuritiesCurrent'],
-  'debtTotal': ['LongTermDebt', 'DebtLongtermAndShorttermCombinedAmount'],
-  'debtNoncur': ['LongTermDebtNoncurrent'],
-  'debtCur': ['LongTermDebtCurrent'],
+  'debtTotal': ['LongTermDebt', 'DebtLongtermAndShorttermCombinedAmount', 'DebtAndCapitalLeaseObligations',
+    'LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities'],
+  'debtNoncur': ['LongTermDebtNoncurrent', 'LongTermDebtAndCapitalLeaseObligations'],
+  'debtCur': ['LongTermDebtCurrent', 'LongTermDebtAndCapitalLeaseObligationsCurrent', 'DebtCurrent'],
   'cp': ['CommercialPaper', 'ShortTermBorrowings'],
   'ocf': ['NetCashProvidedByUsedInOperatingActivities',
     'NetCashProvidedByUsedInOperatingActivitiesContinuingOperations'],
   'capex': ['PaymentsToAcquirePropertyPlantAndEquipment', 'PaymentsToAcquireProductiveAssets'],
 }
-TICKER_ALIAS = {'BRK.B': 'BRK-B', 'BNY': 'BK'}   # SEC 표기와 시트 표기가 다른 경우
+TICKER_ALIAS = {'BRK.B': 'BRK-B'}   # SEC 표기와 시트 표기가 다른 경우
 PER_SHARE_DIVISOR = {'BRK.B': 1500}              # 버크셔: A주 1주 = B주 1,500주
 
 
