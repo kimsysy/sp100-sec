@@ -29,7 +29,7 @@ OUT = ROOT / 'data' / 'v2'
 EMAIL = os.environ.get('SEC_EMAIL') or 'contact@example.com'
 BROWSER = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'}
 TOP_N = 2000
-CACHE_VERSION = 4          # 계산 방식을 바꾸면 올림 → 다음 실행에서 모든 회사 실적을 다시 받음
+CACHE_VERSION = 5          # 계산 방식을 바꾸면 올림 → 다음 실행에서 모든 회사 실적을 다시 받음
 FUND_BUDGET_MIN = float(os.environ.get('FUND_BUDGET_MIN', '110'))   # 실적 수집에 쓸 최대 시간(분)
 START = time.time()
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -210,7 +210,8 @@ def download_prices(tickers):
             sp = []
             if splits is not None and t in splits:
                 ss = splits[t].dropna()
-                sp = [(d.date().isoformat(), float(v)) for d, v in ss[ss > 0].items()]
+                # 1.5배 미만은 분사(스핀오프) 가격 조정이 분할로 잡힌 경우가 많아서 뺌
+                sp = [(d.date().isoformat(), float(v)) for d, v in ss[ss > 0].items() if v >= 1.5 or v <= 1 / 1.5]
             res[t] = {'p': float(srs.iloc[-1]), 'date': last_d.isoformat(), 'prev': float(srs.iloc[-2]),
                       'y1': float(past.iloc[-1]) if len(past) else None, 'hi': float(year.max()), 'splits': sp}
         log('주가', i + len(chunk), '/', len(tickers), '받음', len(res))
@@ -340,10 +341,16 @@ def compute(m, fund, px, est):
         shares = shares * split_adj                                 # 공시 이후 분할: 주식 수·주당 값 보정
         memo.append(f'공시 이후 분할 반영(×{split_adj:g})')
     mcap = p * shares if p and shares else None                       # 달러
-    if mcap is None and num(est.get('marketCap')) and p:
-        ymc, ypx = num(est.get('marketCap')), num(est.get('currentPrice'))
-        mcap = ymc * (p / ypx if ypx else 1)                          # 공시에 주식 수가 없으면 야후 시가총액
-        memo.append('시가총액은 야후 값')
+    per_override = False
+    ymc, ypx = num(est.get('marketCap')), num(est.get('currentPrice'))
+    if ymc and p:
+        ymc = ymc * (p / ypx if ypx else 1)
+        if mcap is None:
+            mcap = ymc                                                # 공시에 주식 수가 없으면 야후 시가총액
+            memo.append('시가총액은 야후 값')
+        elif not 0.5 <= mcap / ymc <= 2:
+            mcap, per_override = ymc, True                            # ADR 비율·주식 종류 문제로 2배 넘게 다르면
+            memo.append('시가총액은 야후 값(공시 주식 수와 차이 큼)')
     eps = F(8)
     if eps is not None and split_adj != 1.0:
         eps = eps / split_adj
@@ -365,13 +372,13 @@ def compute(m, fund, px, est):
     d_ps = dps if dps and dps > 0 else y_rate
     fwd = num(est.get('forwardEps'))
     tgt = num(est.get('targetMeanPrice'))
-    warn = any(k in ' '.join(memo) for k in ('분할', '단위', '이전 CIK', 'EPS는 야후', '표지 값')) or bool(check)
+    warn = any(k in ' '.join(memo) for k in ('분할', '단위', '이전 CIK', 'EPS는 야후', '표지 값', '차이 큼')) or bool(check)
     if check:
         memo.append(check)
     return {
         '전일 종가': p, '1일 등락': div(p, px.get('prev')) - 1 if px and px.get('prev') else None,
         '시가총액($십억)': mcap / 1e9 if mcap else None,
-        'PER': div(p, eps) if eps and eps > 0 else None,
+        'PER': (div(mcap, F(7)) if F(7) and F(7) > 0 else None) if per_override else (div(p, eps) if eps and eps > 0 else None),
         '포워드 PER': div(p, fwd) if fwd and fwd > 0 else None,
         'P/S': div(mcap, rev) if rev and rev > 0 else None,
         'P/B': div(mcap, eq) if eq and eq > 0 else None,
@@ -482,6 +489,10 @@ def main():
         c = fund.get(str(m['cik'])) or {}
         sh = num(c['row'][11]) if c.get('v') == CACHE_VERSION and c.get('row') else None   # 지난번에 보정한 주식 수 우선
         sh = sh or m['frame_shares']
+        if sh and px and c.get('row'):
+            for d, r_ in px.get('splits') or []:
+                if c['row'][4] and d > c['row'][4]:
+                    sh *= r_
         m['mcap'] = px['p'] * sh if px and sh else 0
     trusts = {int(k) for k, v in fund.items() if str(v.get('sic')) == '6221'}   # 지난번에 신탁으로 확인된 곳
     ranked = sorted((m for m in pick.values() if m['cik'] not in trusts), key=lambda m: -m['mcap'])
@@ -495,7 +506,10 @@ def main():
     # 3) 실적·추정치
     fund = refresh_fundamentals(s, members, fund, prices)
     save_json('fund_cache.json', fund)
-    est = refresh_estimates([m['ticker'] for m in members if m['sp500']], load_json('est_cache.json', {}))
+    # 추정치는 S&P 500만. 그 밖에 시가총액 $10B 이상 회사는 야후 시가총액만 받아 ADR 비율 같은 오류를 확인
+    big = [m['ticker'] for m in members if not m['sp500'] and m['mcap'] > 10e9]
+    est = refresh_estimates([m['ticker'] for m in members if m['sp500']] + big, load_json('est_cache.json', {}))
+    log('야후 시가총액 확인 대상(S&P 500 밖)', len(big))
     save_json('est_cache.json', est)
     status['실적'] = f"{sum(1 for m in members if (fund.get(str(m['cik'])) or {}).get('row', [None]*3)[2])}/{len(members)}개"
     status['추정치'] = f"{sum(1 for m in members if m['sp500'] and m['ticker'] in est)}/{sum(1 for m in members if m['sp500'])}개"
@@ -507,7 +521,10 @@ def main():
         if str(c.get('sic')) == '6221':     # 원자재·통화·코인 신탁(ETF 성격)은 회사가 아니라서 뺌
             continue
         f = c.get('row')
-        r = compute(m, f, prices.get(m['ticker']), est.get(m['ticker'], {}) if m['sp500'] else {})
+        e = est.get(m['ticker'], {})
+        if not m['sp500']:
+            e = {k: e.get(k) for k in ('marketCap', 'currentPrice')}   # S&P 500 밖은 시가총액 확인용만
+        r = compute(m, f, prices.get(m['ticker']), e)
         sector = (gics.get(m['ticker']) if m['sp500'] and gics.get(m['ticker'])
                   else SECTOR_OVERRIDE.get(m['ticker']) or sic_sector(c.get('sic'), m['name']))
         r.update({'티커': m['ticker'], '회사': short_name(m['name']), '섹터': sector,

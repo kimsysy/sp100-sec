@@ -245,8 +245,9 @@ def build_row(ticker, cik, facts, sic='', recent_split=False):
             sh = {'now': raw * f, 'prev': sh['prev'] * f if sh['prev'] else None}
             notes.append('주식 수 단위 보정(×' + ('1,000' if f == 1e3 else '1,000,000') + ')')
     cover = cover_shares(facts)
-    if sh and sh['now'] and cover and ticker not in PER_SHARE_DIVISOR and not 0.5 <= sh['now'] / cover <= 2:
-        # 분기 가중평균 주식 수가 표지의 최근 발행주식 수와 2배 넘게 다르면(대규모 병합·분할·증자) 표지 값을 씀
+    if sh and sh['now'] and cover and ticker not in PER_SHARE_DIVISOR and not 0.2 <= sh['now'] / cover <= 5:
+        # 분기 가중평균 주식 수가 표지의 최근 발행주식 수와 5배 넘게 다르면(대규모 주식 병합 등) 표지 값을 씀.
+        # 2~5배 차이는 주식 종류가 여러 개인 회사(예: MA, CME)에서 흔해서 그대로 둠
         sh = {'now': cover, 'prev': None}
         notes.append('주식 수는 표지 값(최근 병합·분할·증자 반영)')
     eq = instant_latest(ps('equity'))
