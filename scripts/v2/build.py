@@ -29,7 +29,7 @@ OUT = ROOT / 'data' / 'v2'
 EMAIL = os.environ.get('SEC_EMAIL') or 'contact@example.com'
 BROWSER = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'}
 TOP_N = 2000
-CACHE_VERSION = 3          # 계산 방식을 바꾸면 올림 → 다음 실행에서 모든 회사 실적을 다시 받음
+CACHE_VERSION = 4          # 계산 방식을 바꾸면 올림 → 다음 실행에서 모든 회사 실적을 다시 받음
 FUND_BUDGET_MIN = float(os.environ.get('FUND_BUDGET_MIN', '110'))   # 실적 수집에 쓸 최대 시간(분)
 START = time.time()
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -190,9 +190,10 @@ def download_prices(tickers):
     for i in range(0, len(tickers), 400):
         chunk = tickers[i:i + 400]
         try:
-            data = yf.download(chunk, period='400d', interval='1d', auto_adjust=False,
+            data = yf.download(chunk, period='400d', interval='1d', auto_adjust=False, actions=True,
                                progress=False, threads=True, group_by='column')
             close = data['Close']
+            splits = data['Stock Splits'] if 'Stock Splits' in data.columns.get_level_values(0) else None
         except Exception as e:
             log('주가 묶음 실패', i, e)
             continue
@@ -206,8 +207,12 @@ def download_prices(tickers):
             last_d = srs.index[-1].date()
             year = srs[srs.index.date > last_d - dt.timedelta(days=365)]
             past = srs[srs.index.date <= last_d - dt.timedelta(days=365)]
+            sp = []
+            if splits is not None and t in splits:
+                ss = splits[t].dropna()
+                sp = [(d.date().isoformat(), float(v)) for d, v in ss[ss > 0].items()]
             res[t] = {'p': float(srs.iloc[-1]), 'date': last_d.isoformat(), 'prev': float(srs.iloc[-2]),
-                      'y1': float(past.iloc[-1]) if len(past) else None, 'hi': float(year.max())}
+                      'y1': float(past.iloc[-1]) if len(past) else None, 'hi': float(year.max()), 'splits': sp}
         log('주가', i + len(chunk), '/', len(tickers), '받음', len(res))
     return res
 
@@ -236,7 +241,7 @@ def recent_filers(s, days_back=10):
     return ciks
 
 
-def refresh_fundamentals(s, members, cache):
+def refresh_fundamentals(s, members, cache, prices):
     fresh = recent_filers(s)
     today = dt.date.today().isoformat()
     todo = []
@@ -266,7 +271,8 @@ def refresh_fundamentals(s, members, cache):
                     sic = sc.fetch_json(s, f'https://data.sec.gov/submissions/CIK{cik:010d}.json').get('sic', '')
                 except Exception:
                     sic = ''
-            row = sc.build_row(t, cik, facts, sic)
+            recent = bool((prices.get(t) or {}).get('splits'))
+            row = sc.build_row(t, cik, facts, sic, recent_split=recent)
             if sc.PREDECESSOR_CIK.get(t):
                 row[19] = '; '.join(x for x in [row[19], '이전 CIK 합산'] if x)
         except Exception as e:
@@ -325,12 +331,22 @@ def compute(m, fund, px, est):
     cls = fund[22] if fund and len(fund) > 22 else ''
     fin = cls in FIN
     shares = F(11) or m.get('frame_shares')
+    filed = fund[4] if fund and len(fund) > 4 and fund[4] else ''
+    later = [r for d, r in (px.get('splits') or [] if px else []) if filed and d > filed]
+    split_adj = 1.0
+    for r_ in later:
+        split_adj *= r_
+    if split_adj != 1.0 and shares:
+        shares = shares * split_adj                                 # 공시 이후 분할: 주식 수·주당 값 보정
+        memo.append(f'공시 이후 분할 반영(×{split_adj:g})')
     mcap = p * shares if p and shares else None                       # 달러
     if mcap is None and num(est.get('marketCap')) and p:
         ymc, ypx = num(est.get('marketCap')), num(est.get('currentPrice'))
         mcap = ymc * (p / ypx if ypx else 1)                          # 공시에 주식 수가 없으면 야후 시가총액
         memo.append('시가총액은 야후 값')
     eps = F(8)
+    if eps is not None and split_adj != 1.0:
+        eps = eps / split_adj
     if eps is None and est.get('trailingEps') is not None:
         eps = num(est['trailingEps'])
         if eps is not None:
@@ -340,7 +356,7 @@ def compute(m, fund, px, est):
     fcf = ocf - (capex or 0) if ocf is not None else None
     netcash = cash - debt if cash is not None and debt is not None and not fin else None
     ev = mcap - netcash if mcap and netcash is not None else None
-    dps = F(20)
+    dps = F(20) / split_adj if F(20) is not None else None
     y_rate = num(est.get('dividendRate'))
     check = ''
     ref = dps or num(est.get('trailingAnnualDividendRate'))
@@ -349,7 +365,7 @@ def compute(m, fund, px, est):
     d_ps = dps if dps and dps > 0 else y_rate
     fwd = num(est.get('forwardEps'))
     tgt = num(est.get('targetMeanPrice'))
-    warn = any(k in ' '.join(memo) for k in ('분할', '단위', '이전 CIK', 'EPS는 야후')) or bool(check)
+    warn = any(k in ' '.join(memo) for k in ('분할', '단위', '이전 CIK', 'EPS는 야후', '표지 값')) or bool(check)
     if check:
         memo.append(check)
     return {
@@ -477,7 +493,7 @@ def main():
     log('대상 종목', len(members), '2000위 시가총액 $%.2fB' % (members[min(TOP_N, len(members)) - 1]['mcap'] / 1e9))
 
     # 3) 실적·추정치
-    fund = refresh_fundamentals(s, members, fund)
+    fund = refresh_fundamentals(s, members, fund, prices)
     save_json('fund_cache.json', fund)
     est = refresh_estimates([m['ticker'] for m in members if m['sp500']], load_json('est_cache.json', {}))
     save_json('est_cache.json', est)

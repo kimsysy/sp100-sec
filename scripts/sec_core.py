@@ -213,7 +213,7 @@ def classify(sic, facts):
     return '일반'
 
 
-def build_row(ticker, cik, facts, sic=''):
+def build_row(ticker, cik, facts, sic='', recent_split=False):
     div = PER_SHARE_DIVISOR.get(ticker, 1)
     notes = []
     ps = lambda k, unit='USD': pick_series(facts, TAGS[k], unit)
@@ -244,6 +244,11 @@ def build_row(ticker, cik, facts, sic=''):
         if f != 1:
             sh = {'now': raw * f, 'prev': sh['prev'] * f if sh['prev'] else None}
             notes.append('주식 수 단위 보정(×' + ('1,000' if f == 1e3 else '1,000,000') + ')')
+    cover = cover_shares(facts)
+    if sh and sh['now'] and cover and ticker not in PER_SHARE_DIVISOR and not 0.5 <= sh['now'] / cover <= 2:
+        # 분기 가중평균 주식 수가 표지의 최근 발행주식 수와 2배 넘게 다르면(대규모 병합·분할·증자) 표지 값을 씀
+        sh = {'now': cover, 'prev': None}
+        notes.append('주식 수는 표지 값(최근 병합·분할·증자 반영)')
     eq = instant_latest(ps('equity'))
     cash = instant_latest(ps('cash'))
     st = instant_at(ps('stInv'), cash and cash['end'])
@@ -267,10 +272,10 @@ def build_row(ticker, cik, facts, sic=''):
     if eps_t and ni_t and sh and sh['now']:
         ni_ps = ni_t['val'] / sh['now']
         r = eps_t['val'] / ni_ps if ni_ps else 1
-        near = lambda x, n: abs(x / n - 1) < 0.12
         # 분할 전후 주당 값이 섞이면 EPS가 순이익÷주식 수의 몇 배로 벌어짐(예: BKNG 25:1).
-        # 우선주·소수지분 때문에 생기는 작은 차이는 분할로 보지 않음.
-        if ni_ps > 0 and (r >= 3 or r <= 1 / 3 or near(r, 2) or near(r, 1.5) or near(1 / r, 2) or near(1 / r, 1.5)):
+        # 최근 1년 안에 분할이 확인된 회사(주가 자료 기준)도 같은 방식으로 계산.
+        # 합병·우선주·소수지분 때문에 생기는 차이는 분할로 보지 않음.
+        if ni_ps > 0 and (recent_split or r >= 3 or r <= 1 / 3):
             split = True
             eps_t = {'val': ni_ps, 'end': eps_t['end']}
             notes.append('주식 분할 의심: EPS=순이익÷주식 수, 배당은 야후 값 사용')
