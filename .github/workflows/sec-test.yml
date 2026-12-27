@@ -1,0 +1,26 @@
+name: SEC 접속 테스트
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: SEC 주소 3개 확인
+        env:
+          SEC_EMAIL: ${{ secrets.SEC_EMAIL }}
+        run: |
+          UA="Student valuation research ${SEC_EMAIL:-contact@example.com}"
+          for u in https://www.sec.gov/files/company_tickers.json \
+                   https://data.sec.gov/api/xbrl/companyfacts/CIK0000320193.json \
+                   https://data.sec.gov/submissions/CIK0000320193.json; do
+            code=$(curl -s --compressed -o /tmp/out -w '%{http_code}' -H "User-Agent: $UA" "$u")
+            echo "$code $u $(head -c 100 /tmp/out | tr '\n' ' ')"
+          done
+      - name: yfinance 확인 (포워드 PER·목표가·배당)
+        run: |
+          pip install -q yfinance
+          python -c "
+          import yfinance as yf
+          for t in ['AAPL','MSFT','BRK-B']:
+              i = yf.Ticker(t).info
+              print(t, i.get('forwardPE'), i.get('targetMeanPrice'), i.get('dividendYield'))
+          "
