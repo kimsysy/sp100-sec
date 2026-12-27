@@ -147,9 +147,14 @@ def dps_ttm(lst, latest_end):
         if len(picked) >= 4:
             vals = [quarter_value(lst, e) for e in picked[:4]]
             if all(v is not None for v in vals):
+                if min(vals) <= 0:      # 누적 기간에 분기 금액을 그대로 적은 회사(예: V) - 믿을 수 없음
+                    return None
                 t = {'val': sum(vals), 'end': last}
         if t is None:
             t = flow_ttm(lst)
+            q3 = [f['val'] for f in flows if 75 <= dur(f) <= 105]
+            if t and q3 and t['val'] < 1.5 * max(q3):   # 12개월 합이 한 분기 수준이면 태그 오류로 봄
+                return None
     if not t or abs(days(t['end'], latest_end)) > 120:
         return None
     return t
@@ -192,6 +197,9 @@ def build_row(ticker, cik, facts):
     dps_t = dps_ttm(ps('dps', 'USD/shares'), latest['end'])
     q = quarter_growth(rev)
     sh = share_change(ps('dilShares', 'shares'))
+    if sh and sh['now'] and sh['now'] < 1e6:   # 주식 수를 백만 주 단위로 잘못 적은 경우(예: MCD 708.3)
+        sh = {'now': sh['now'] * 1e6, 'prev': sh['prev'] * 1e6 if sh['prev'] else None}
+        notes.append('주식 수 단위 보정(백만 주)')
     eq = instant_latest(ps('equity'))
     cash = instant_latest(ps('cash'))
     st = instant_at(ps('stInv'), cash and cash['end'])
@@ -205,6 +213,8 @@ def build_row(ticker, cik, facts):
 
     if rev_t and rev_t['end'] != latest['end']:
         notes.append('매출 TTM 기준일 ' + rev_t['end'])
+    if not eps_t:
+        notes.append('EPS 태그 없음')
     if not op_t:
         notes.append('영업이익 태그 없음')
     if not debt:
