@@ -30,7 +30,7 @@ TAGS = {
   'capex': ['PaymentsToAcquirePropertyPlantAndEquipment', 'PaymentsToAcquireProductiveAssets'],
 }
 TICKER_ALIAS = {'BRK.B': 'BRK-B'}   # SEC 표기와 시트 표기가 다른 경우
-PER_SHARE_DIVISOR = {'BRK.B': 1500}              # 버크셔: A주 1주 = B주 1,500주
+PER_SHARE_DIVISOR = {'BRK.B': 1500, 'BRK-B': 1500}   # 버크셔: A주 1주 = B주 1,500주
 # 지주사 전환 등으로 SEC 등록번호가 바뀐 회사: 예전 번호의 공시를 합쳐서 12개월 실적을 계산
 PREDECESSOR_CIK = {'XOM': [34088]}
 
