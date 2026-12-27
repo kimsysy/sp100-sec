@@ -160,6 +160,20 @@ def dps_ttm(lst, latest_end):
         return None
     return t
 
+def cover_shares(facts):
+    """보고서 표지(dei)에 적힌 최근 발행주식 수. 주식 종류가 여러 개면 합침."""
+    vals = (((facts.get('facts') or {}).get('dei') or {}).get('EntityCommonStockSharesOutstanding') or {}).get('units', {}).get('shares', [])
+    if not vals:
+        return None
+    end = max(v['end'] for v in vals)
+    latest = {}
+    for v in vals:
+        if v['end'] == end:
+            latest[(v.get('frame'), v['val'])] = v['val']
+    tot = sum(latest.values())
+    return tot or None
+
+
 def instant_latest(lst):
     inst = [f for f in lst if not f.get('start')]
     if not inst:
@@ -220,12 +234,13 @@ def build_row(ticker, cik, facts, sic=''):
         # 주식 수를 천 주·백만 주 단위로 잘못 적은 회사(예: MCD 708.3, NTNX 294,602)가 있음.
         # 순이익 ÷ 주식 수가 공시 EPS와 가장 가까워지는 배수를 고름. 원래 주식 수가 적은 회사(예: SEB)는 그대로.
         raw, f = sh['now'], 1
+        cover = cover_shares(facts)
         if eps_t and ni_t and eps_t['val']:
             f = min((1, 1e3, 1e6), key=lambda k: abs(ni_t['val'] / (raw * k) / eps_t['val'] - 1))
+        elif cover:      # EPS가 없으면 표지(dei)의 발행주식 수와 비교
+            f = min((1, 1e3, 1e6), key=lambda k: abs(raw * k / cover - 1))
         elif raw < 1e4:
             f = 1e6
-        elif raw < 1e6:
-            f = 1e3
         if f != 1:
             sh = {'now': raw * f, 'prev': sh['prev'] * f if sh['prev'] else None}
             notes.append('주식 수 단위 보정(×' + ('1,000' if f == 1e3 else '1,000,000') + ')')

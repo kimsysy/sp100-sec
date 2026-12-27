@@ -29,7 +29,7 @@ OUT = ROOT / 'data' / 'v2'
 EMAIL = os.environ.get('SEC_EMAIL') or 'contact@example.com'
 BROWSER = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'}
 TOP_N = 2000
-CACHE_VERSION = 2          # 계산 방식을 바꾸면 올림 → 다음 실행에서 모든 회사 실적을 다시 받음
+CACHE_VERSION = 3          # 계산 방식을 바꾸면 올림 → 다음 실행에서 모든 회사 실적을 다시 받음
 FUND_BUDGET_MIN = float(os.environ.get('FUND_BUDGET_MIN', '110'))   # 실적 수집에 쓸 최대 시간(분)
 START = time.time()
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -460,10 +460,13 @@ def main():
     # 2) 주가 → 시가총액 순위
     prices = download_prices(sorted(m['ticker'] for m in pick.values()))
     status['주가'] = f'{len(prices)}/{len(pick)}개'
+    fund = load_json('fund_cache.json', {})
     for m in pick.values():
         px = prices.get(m['ticker'])
-        m['mcap'] = px['p'] * m['frame_shares'] if px and m['frame_shares'] else 0
-    fund = load_json('fund_cache.json', {})
+        c = fund.get(str(m['cik'])) or {}
+        sh = num(c['row'][11]) if c.get('v') == CACHE_VERSION and c.get('row') else None   # 지난번에 보정한 주식 수 우선
+        sh = sh or m['frame_shares']
+        m['mcap'] = px['p'] * sh if px and sh else 0
     trusts = {int(k) for k, v in fund.items() if str(v.get('sic')) == '6221'}   # 지난번에 신탁으로 확인된 곳
     ranked = sorted((m for m in pick.values() if m['cik'] not in trusts), key=lambda m: -m['mcap'])
     members = [m for m in ranked if m['mcap'] > 0][:TOP_N]
