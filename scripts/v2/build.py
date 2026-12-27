@@ -314,11 +314,16 @@ def refresh_estimates(tickers, cache):
 
 
 # ---------------------------------------------------------------- 표 계산
-COLS = ['순위', '티커', '회사', '섹터', '전일 종가', '1일 등락', '시가총액($십억)', 'PER', '섹터 대비 PER',
-        '포워드 PER', 'P/S', 'P/B', 'P/FCF', 'EV/매출', 'EV/FCF', '매출 성장(분기)', '영업이익률', '순이익률',
-        'ROE', '부채/자본', '순현금($십억)', '순현금/시총', '주식 수 1년 증감', '목표주가', '목표가 괴리율',
-        '배당수익률', '1년 수익률', '52주 고점 대비', '공시 기준', '확인', '메모', '섹터 기준', '금융 구분',
-        'S&P100', 'S&P500', '종가 날짜']
+COLS = ['순위', '티커', '회사', '섹터', '전일 종가', '1일 등락', '시가총액($십억)',
+        # 질적 지표: 얼마나 좋은 회사인가
+        'ROE', '섹터 대비 ROE', '영업이익률', '순이익률', '현금전환율', '부채/자본', '순현금($십억)', '순현금/시총',
+        # 성장
+        '매출 성장(분기)', '추정/공시 EPS', '주식 수 1년 증감',
+        # 가격 멀티플: 얼마나 싼가
+        'PER', '섹터 대비 PER', '포워드 PER', 'P/S', 'P/B', 'P/FCF', 'EV/매출', 'EV/FCF',
+        # 기대·주가
+        '목표주가', '목표가 괴리율', '배당수익률', '1년 수익률', '52주 고점 대비',
+        '공시 기준', '확인', '메모', '섹터 기준', '금융 구분', 'S&P100', 'S&P500', '종가 날짜']
 
 
 def div(a, b):
@@ -389,6 +394,10 @@ def compute(m, fund, px, est):
         '영업이익률': div(op, rev) if op is not None and rev and rev > 0 and not fin else None,
         '순이익률': div(ni, rev) if ni is not None and rev and rev > 0 else None,
         'ROE': div(ni, eq) if ni is not None and eq and eq > 0 else None,
+        # 잉여현금흐름 ÷ 순이익: 회계 이익이 실제 현금으로 얼마나 남는지. 적자·은행·보험은 비움
+        '현금전환율': div(fcf, ni) if fcf is not None and ni and ni > 0 and not fin else None,
+        # 애널리스트 선행 EPS(보통 조정 이익) ÷ 공시 EPS(회계 이익). 성장률이 아니라 두 기준의 차이로 읽을 것
+        '추정/공시 EPS': div(fwd, eps) if fwd and fwd > 0 and eps and eps > 0 else None,
         '부채/자본': div(debt, eq) if debt is not None and eq and eq > 0 else None,
         '순현금($십억)': netcash / 1e9 if netcash is not None else None,
         '순현금/시총': div(netcash, mcap) if netcash is not None and mcap else None,
@@ -537,7 +546,7 @@ def main():
 
     # 5) 섹터 중앙값 (S&P 500 기준, 5곳 미만이면 비움)
     sec_rows, med = [], {}
-    keys = ['PER', '포워드 PER', 'EV/매출', '매출 성장(분기)', '영업이익률', 'ROE']
+    keys = ['PER', '포워드 PER', 'EV/매출', '매출 성장(분기)', '영업이익률', 'ROE', '현금전환율']
     for sector in sorted({r['섹터'] for r in rows if r['S&P500'] and r['섹터']}):
         grp = [r for r in rows if r['S&P500'] and r['섹터'] == sector]
         line = [sector, len(grp)]
@@ -550,6 +559,8 @@ def main():
     for r in rows:
         mper = med.get((r['섹터'], 'PER'))
         r['섹터 대비 PER'] = r['PER'] / mper - 1 if r['PER'] and mper else None
+        mroe = med.get((r['섹터'], 'ROE'))
+        r['섹터 대비 ROE'] = r['ROE'] - mroe if r['ROE'] is not None and mroe is not None else None   # %p 차이
 
     table = lambda rs: [[fmt(r.get(c)) for c in COLS] for r in rs]
     write_csv(OUT / 'top2000.csv', COLS, table(rows))
