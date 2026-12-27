@@ -5,7 +5,7 @@ HEADERS = ['티커', 'CIK', '최근 분기말', '공시 종류', '공시일',
   'TTM 매출', 'TTM 영업이익', 'TTM 순이익', 'TTM 희석 EPS',
   '최근 분기 매출', '전년 동기 매출', '희석 주식 수(최근 분기)', '희석 주식 수(1년 전)',
   '자기자본', '현금+단기투자', '총차입금', 'TTM 영업현금흐름', 'TTM 설비투자',
-  '갱신 시각', '메모']
+  '갱신 시각', '메모', 'TTM 주당 배당']
 
 # 같은 항목을 회사마다 다른 태그로 공시하므로 후보를 여러 개 둠(가장 최근 기간이 있는 태그 사용)
 TAGS = {
@@ -26,10 +26,13 @@ TAGS = {
   'cp': ['CommercialPaper', 'ShortTermBorrowings'],
   'ocf': ['NetCashProvidedByUsedInOperatingActivities',
     'NetCashProvidedByUsedInOperatingActivitiesContinuingOperations'],
+  'dps': ['CommonStockDividendsPerShareDeclared', 'CommonStockDividendsPerShareCashPaid'],
   'capex': ['PaymentsToAcquirePropertyPlantAndEquipment', 'PaymentsToAcquireProductiveAssets'],
 }
 TICKER_ALIAS = {'BRK.B': 'BRK-B'}   # SEC 표기와 시트 표기가 다른 경우
 PER_SHARE_DIVISOR = {'BRK.B': 1500}              # 버크셔: A주 1주 = B주 1,500주
+# 지주사 전환 등으로 SEC 등록번호가 바뀐 회사: 예전 번호의 공시를 합쳐서 12개월 실적을 계산
+PREDECESSOR_CIK = {'XOM': [34088]}
 
 
 def days(a, b):
@@ -128,6 +131,21 @@ def share_change(lst):
     pe = next((e for e in sorted({f['end'] for f in flows}) if abs(days(e, end) - 365) <= 14), None)
     return {'now': now, 'prev': pick(pe) if pe else None}
 
+def dps_ttm(lst, latest_end):
+    """주당 배당 12개월 합. 누적값으로 못 구하면 최근 분기 4개를 더함. 최근 공시와 120일 넘게 차이 나면 버림."""
+    t = flow_ttm(lst)
+    if not t:
+        qs = {}
+        for f in lst:
+            if f.get('start') and 75 <= dur(f) <= 105:
+                qs[f['end']] = f['val']
+        ends = sorted(qs)[-4:]
+        if len(ends) == 4 and days(ends[0], ends[-1]) <= 300:
+            t = {'val': sum(qs[e] for e in ends), 'end': ends[-1]}
+    if not t or abs(days(t['end'], latest_end)) > 120:
+        return None
+    return t
+
 def instant_latest(lst):
     inst = [f for f in lst if not f.get('start')]
     if not inst:
@@ -163,6 +181,7 @@ def build_row(ticker, cik, facts):
     eps_t = flow_ttm(ps('eps', 'USD/shares'))
     ocf_t = flow_ttm(ps('ocf'))
     cap_t = flow_ttm(ps('capex'))
+    dps_t = dps_ttm(ps('dps', 'USD/shares'), latest['end'])
     q = quarter_growth(rev)
     sh = share_change(ps('dilShares', 'shares'))
     eq = instant_latest(ps('equity'))
@@ -194,6 +213,7 @@ def build_row(ticker, cik, facts):
         v(eq), cash['val'] + (st['val'] if st else 0) if cash else '',
         debt['val'] + (cp['val'] if cp else 0) if debt else '',
         v(ocf_t), v(cap_t), now_str(), '; '.join(notes),
+        dps_t['val'] / div if dps_t else '',
     ]
 
 
@@ -220,6 +240,15 @@ def load_cik_map(s):
     data = fetch_json(s, 'https://www.sec.gov/files/company_tickers.json')
     return {str(v['ticker']).upper(): v['cik_str'] for v in data.values()}
 
+def merge_facts(base, extra):
+    """두 회사 번호의 us-gaap 공시를 합침(같은 기간은 pick_series가 나중 공시를 고름)."""
+    g = base.setdefault('facts', {}).setdefault('us-gaap', {})
+    for tag, obj in ((extra.get('facts') or {}).get('us-gaap') or {}).items():
+        tgt = g.setdefault(tag, {'units': {}}).setdefault('units', {})
+        for unit, vals in obj.get('units', {}).items():
+            tgt.setdefault(unit, []).extend(vals)
+    return base
+
 def collect(tickers, email, log=print):
     s = make_session(email)
     cik_map = load_cik_map(s)
@@ -230,7 +259,11 @@ def collect(tickers, email, log=print):
             if not cik:
                 raise RuntimeError('SEC 티커 목록에 없음')
             facts = fetch_json(s, f'https://data.sec.gov/api/xbrl/companyfacts/CIK{int(cik):010d}.json')
+            for old in PREDECESSOR_CIK.get(t, []):
+                merge_facts(facts, fetch_json(s, f'https://data.sec.gov/api/xbrl/companyfacts/CIK{old:010d}.json'))
             row = build_row(t, cik, facts)
+            if PREDECESSOR_CIK.get(t):
+                row[19] = '; '.join(x for x in [row[19], '이전 CIK ' + ','.join(map(str, PREDECESSOR_CIK[t])) + ' 합산'] if x)
         except Exception as e:
             row = blank_row(t, f'오류: {e}')
         rows.append(row)
