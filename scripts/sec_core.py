@@ -182,14 +182,14 @@ def blank_row(t, memo):
 
 def classify(sic, facts):
     """SEC 산업분류(SIC)와 예금 계정으로 은행·보험 판별. 이 회사들은 순현금·EV·P/FCF가 의미 없음.
-    60xx 예금기관 → 은행, 63xx 보험사 → 보험, 61xx·62xx(카드·증권)는 예금 계정이 있으면 은행형."""
+    60xx 예금기관 → 은행, 63xx 보험사 → 보험(6324 건강보험사 제외), 61xx·62xx(카드·증권)는 예금 계정이 있으면 은행형."""
     try:
         code = int(sic)
     except (TypeError, ValueError):
         return ''
     if 6000 <= code <= 6099:
         return '은행'
-    if 6300 <= code <= 6399:
+    if 6300 <= code <= 6399 and code != 6324:   # 6324(건강보험·의료관리, 예: UNH)는 일반 기업처럼 봄
         return '보험'
     if 6100 <= code <= 6299:
         dep = instant_latest(pick_series(facts, ['Deposits'], 'USD'))
