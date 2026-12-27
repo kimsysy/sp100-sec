@@ -29,6 +29,7 @@ OUT = ROOT / 'data' / 'v2'
 EMAIL = os.environ.get('SEC_EMAIL') or 'contact@example.com'
 BROWSER = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36'}
 TOP_N = 2000
+CACHE_VERSION = 2          # 계산 방식을 바꾸면 올림 → 다음 실행에서 모든 회사 실적을 다시 받음
 FUND_BUDGET_MIN = float(os.environ.get('FUND_BUDGET_MIN', '110'))   # 실적 수집에 쓸 최대 시간(분)
 START = time.time()
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -75,10 +76,16 @@ SIC_RULES = [  # (시작, 끝, 섹터) 앞에 있는 규칙이 우선
 ]
 
 
-def sic_sector(sic):
+# SIC가 실제 사업과 크게 다른 회사(예: 비트코인 채굴에서 AI 데이터센터로 바뀐 회사)
+SECTOR_OVERRIDE = {'IREN': 'IT', 'CIFR': 'IT', 'WULF': 'IT', 'CORZ': 'IT', 'HUT': 'IT',
+                   'MARA': 'IT', 'RIOT': 'IT', 'CLSK': 'IT', 'APLD': 'IT', 'BTDR': 'IT'}
+
+
+def sic_sector(sic, name=''):
     code = num(sic)
     if code is None:
-        return ''
+        # SIC가 없는 회사는 대부분 사업개발회사(BDC)·대출 펀드
+        return '금융' if re.search(r'Capital|Lending|BDC|Credit|Finance|Income Fund', str(name), re.I) else '기타'
     for a, b, s in SIC_RULES:
         if a <= code <= b:
             return s
@@ -235,7 +242,7 @@ def refresh_fundamentals(s, members, cache):
     todo = []
     for m in members:
         c = cache.get(str(m['cik']))
-        if not c:
+        if not c or c.get('v') != CACHE_VERSION:
             todo.append((0, m))                          # 처음 보는 회사
         elif m['cik'] in fresh and c.get('checked', '') < today:
             todo.append((1, m))                          # 최근 새 공시
@@ -265,7 +272,7 @@ def refresh_fundamentals(s, members, cache):
         except Exception as e:
             row = sc.blank_row(t, f'오류: {e}'[:120])
             sic = (cache.get(str(cik)) or {}).get('sic', '')
-        cache[str(cik)] = {'row': row, 'sic': sic, 'checked': today}
+        cache[str(cik)] = {'row': row, 'sic': sic, 'checked': today, 'v': CACHE_VERSION}
         done += 1
         if done % 100 == 0:
             log('실적', done, '/', len(todo))
@@ -279,14 +286,15 @@ def refresh_estimates(tickers, cache):
     fails = 0
     today = dt.date.today().isoformat()
     for t in tickers:
-        if cache.get(t, {}).get('date') == today:
+        if cache.get(t, {}).get('date') == today and 'marketCap' in cache.get(t, {}):
             continue
         try:
             i = yf.Ticker(t).info or {}
             if not i:
                 raise RuntimeError('빈 응답')
             cache[t] = {k: i.get(k) for k in ('forwardEps', 'targetMeanPrice', 'numberOfAnalystOpinions',
-                                              'dividendRate', 'trailingAnnualDividendRate', 'trailingEps')}
+                                              'dividendRate', 'trailingAnnualDividendRate', 'trailingEps',
+                                              'marketCap', 'currentPrice')}
             cache[t]['date'] = today
             fails = 0
         except Exception as e:
@@ -318,6 +326,10 @@ def compute(m, fund, px, est):
     fin = cls in FIN
     shares = F(11) or m.get('frame_shares')
     mcap = p * shares if p and shares else None                       # 달러
+    if mcap is None and num(est.get('marketCap')) and p:
+        ymc, ypx = num(est.get('marketCap')), num(est.get('currentPrice'))
+        mcap = ymc * (p / ypx if ypx else 1)                          # 공시에 주식 수가 없으면 야후 시가총액
+        memo.append('시가총액은 야후 값')
     eps = F(8)
     if eps is None and est.get('trailingEps') is not None:
         eps = num(est['trailingEps'])
@@ -402,12 +414,13 @@ def main():
     spy, spy_asof = spy_holdings()
     status['SPY 보유 종목'] = f'{len(spy)}개 ({spy_asof})'
     log('SPY', len(spy), spy_asof)
-    gics, wiki_cik = {}, {}
+    gics, wiki_cik, wiki_name = {}, {}, {}
     try:
         df = wiki_table('https://en.wikipedia.org/wiki/List_of_S%26P_500_companies')
         for _, r in df.iterrows():
             t = norm(r['Symbol'])
             gics[t] = GICS_KO.get(str(r.get('GICS Sector')), '')
+            wiki_name[t] = str(r.get('Security') or '')
             if num(r.get('CIK')):
                 wiki_cik[t] = int(r['CIK'])
         status['GICS 섹터'] = f'위키백과 {len(gics)}개'
@@ -432,7 +445,7 @@ def main():
     for t, h in sorted(spy.items(), key=lambda x: -(x[1]['weight'] or 0)):
         cik = (by_ticker.get(t) or {}).get('cik') or wiki_cik.get(t)
         if cik and cik not in pick:
-            pick[cik] = {'ticker': t, 'cik': cik, 'name': h['name'], 'sp500': True}
+            pick[cik] = {'ticker': t, 'cik': cik, 'name': wiki_name.get(t) or h['name'], 'sp500': True}
     for u in uni:
         if u['cik'] not in pick and u['cik'] in shares:
             pick[u['cik']] = {'ticker': u['ticker'], 'cik': u['cik'], 'name': u['name'], 'sp500': False}
@@ -450,7 +463,9 @@ def main():
     for m in pick.values():
         px = prices.get(m['ticker'])
         m['mcap'] = px['p'] * m['frame_shares'] if px and m['frame_shares'] else 0
-    ranked = sorted(pick.values(), key=lambda m: -m['mcap'])
+    fund = load_json('fund_cache.json', {})
+    trusts = {int(k) for k, v in fund.items() if str(v.get('sic')) == '6221'}   # 지난번에 신탁으로 확인된 곳
+    ranked = sorted((m for m in pick.values() if m['cik'] not in trusts), key=lambda m: -m['mcap'])
     members = [m for m in ranked if m['mcap'] > 0][:TOP_N]
     keep = {m['cik'] for m in members}
     members += [m for m in ranked if m['sp500'] and m['cik'] not in keep]   # 혹시 빠진 S&P 500 종목
@@ -459,7 +474,7 @@ def main():
     log('대상 종목', len(members), '2000위 시가총액 $%.2fB' % (members[min(TOP_N, len(members)) - 1]['mcap'] / 1e9))
 
     # 3) 실적·추정치
-    fund = refresh_fundamentals(s, members, load_json('fund_cache.json', {}))
+    fund = refresh_fundamentals(s, members, fund)
     save_json('fund_cache.json', fund)
     est = refresh_estimates([m['ticker'] for m in members if m['sp500']], load_json('est_cache.json', {}))
     save_json('est_cache.json', est)
@@ -470,11 +485,14 @@ def main():
     rows = []
     for m in members:
         c = fund.get(str(m['cik'])) or {}
+        if str(c.get('sic')) == '6221':     # 원자재·통화·코인 신탁(ETF 성격)은 회사가 아니라서 뺌
+            continue
         f = c.get('row')
         r = compute(m, f, prices.get(m['ticker']), est.get(m['ticker'], {}) if m['sp500'] else {})
-        sector = gics.get(m['ticker']) if m['sp500'] and gics.get(m['ticker']) else sic_sector(c.get('sic'))
+        sector = (gics.get(m['ticker']) if m['sp500'] and gics.get(m['ticker'])
+                  else SECTOR_OVERRIDE.get(m['ticker']) or sic_sector(c.get('sic'), m['name']))
         r.update({'티커': m['ticker'], '회사': short_name(m['name']), '섹터': sector,
-                  '섹터 기준': 'GICS' if m['sp500'] and gics.get(m['ticker']) else 'SIC 추정',
+                  '섹터 기준': 'GICS' if m['sp500'] and gics.get(m['ticker']) else ('수동' if m['ticker'] in SECTOR_OVERRIDE else 'SIC 추정'),
                   'S&P100': 'Y' if m['ticker'] in sp100 else '', 'S&P500': 'Y' if m['sp500'] else ''})
         rows.append(r)
     rows.sort(key=lambda r: -(r['시가총액($십억)'] or 0))

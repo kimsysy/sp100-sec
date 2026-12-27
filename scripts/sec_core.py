@@ -21,7 +21,8 @@ TAGS = {
   'stInv': ['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'AvailableForSaleSecuritiesDebtSecuritiesCurrent'],
   'debtTotal': ['LongTermDebt', 'DebtLongtermAndShorttermCombinedAmount', 'DebtAndCapitalLeaseObligations',
     'LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities'],
-  'debtNoncur': ['LongTermDebtNoncurrent', 'LongTermDebtAndCapitalLeaseObligations'],
+  'debtNoncur': ['LongTermDebtNoncurrent', 'LongTermDebtAndCapitalLeaseObligations',
+    'ConvertibleDebtNoncurrent', 'ConvertibleNotesPayable', 'ConvertibleDebt', 'SeniorNotes', 'LongTermNotesPayable'],
   'debtCur': ['LongTermDebtCurrent', 'LongTermDebtAndCapitalLeaseObligationsCurrent', 'DebtCurrent'],
   'cp': ['CommercialPaper', 'ShortTermBorrowings'],
   'ocf': ['NetCashProvidedByUsedInOperatingActivities',
@@ -32,7 +33,7 @@ TAGS = {
 TICKER_ALIAS = {'BRK.B': 'BRK-B'}   # SEC 표기와 시트 표기가 다른 경우
 PER_SHARE_DIVISOR = {'BRK.B': 1500, 'BRK-B': 1500}   # 버크셔: A주 1주 = B주 1,500주
 # 지주사 전환 등으로 SEC 등록번호가 바뀐 회사: 예전 번호의 공시를 합쳐서 12개월 실적을 계산
-PREDECESSOR_CIK = {'XOM': [34088]}
+PREDECESSOR_CIK = {'XOM': [34088], 'SYY': [96021]}
 
 
 def days(a, b):
@@ -215,9 +216,19 @@ def build_row(ticker, cik, facts, sic=''):
     dps_t = dps_ttm(ps('dps', 'USD/shares'), latest['end'])
     q = quarter_growth(rev)
     sh = share_change(ps('dilShares', 'shares'))
-    if sh and sh['now'] and sh['now'] < 1e6:   # 주식 수를 백만 주 단위로 잘못 적은 경우(예: MCD 708.3)
-        sh = {'now': sh['now'] * 1e6, 'prev': sh['prev'] * 1e6 if sh['prev'] else None}
-        notes.append('주식 수 단위 보정(백만 주)')
+    if sh and sh['now'] and sh['now'] < 1e7:
+        # 주식 수를 천 주·백만 주 단위로 잘못 적은 회사(예: MCD 708.3, NTNX 294,602)가 있음.
+        # 순이익 ÷ 주식 수가 공시 EPS와 가장 가까워지는 배수를 고름. 원래 주식 수가 적은 회사(예: SEB)는 그대로.
+        raw, f = sh['now'], 1
+        if eps_t and ni_t and eps_t['val']:
+            f = min((1, 1e3, 1e6), key=lambda k: abs(ni_t['val'] / (raw * k) / eps_t['val'] - 1))
+        elif raw < 1e4:
+            f = 1e6
+        elif raw < 1e6:
+            f = 1e3
+        if f != 1:
+            sh = {'now': raw * f, 'prev': sh['prev'] * f if sh['prev'] else None}
+            notes.append('주식 수 단위 보정(×' + ('1,000' if f == 1e3 else '1,000,000') + ')')
     eq = instant_latest(ps('equity'))
     cash = instant_latest(ps('cash'))
     st = instant_at(ps('stInv'), cash and cash['end'])
@@ -240,7 +251,11 @@ def build_row(ticker, cik, facts, sic=''):
     split = False
     if eps_t and ni_t and sh and sh['now']:
         ni_ps = ni_t['val'] / sh['now']
-        if ni_ps and abs(eps_t['val'] / ni_ps - 1) > 0.3:   # 분할 전후 주당 값이 섞인 경우
+        r = eps_t['val'] / ni_ps if ni_ps else 1
+        near = lambda x, n: abs(x / n - 1) < 0.12
+        # 분할 전후 주당 값이 섞이면 EPS가 순이익÷주식 수의 몇 배로 벌어짐(예: BKNG 25:1).
+        # 우선주·소수지분 때문에 생기는 작은 차이는 분할로 보지 않음.
+        if ni_ps > 0 and (r >= 3 or r <= 1 / 3 or near(r, 2) or near(r, 1.5) or near(1 / r, 2) or near(1 / r, 1.5)):
             split = True
             eps_t = {'val': ni_ps, 'end': eps_t['end']}
             notes.append('주식 분할 의심: EPS=순이익÷주식 수, 배당은 야후 값 사용')
