@@ -132,16 +132,24 @@ def share_change(lst):
     return {'now': now, 'prev': pick(pe) if pe else None}
 
 def dps_ttm(lst, latest_end):
-    """주당 배당 12개월 합. 누적값으로 못 구하면 최근 분기 4개를 더함. 최근 공시와 120일 넘게 차이 나면 버림."""
-    t = flow_ttm(lst)
-    if not t:
-        qs = {}
-        for f in lst:
-            if f.get('start') and 75 <= dur(f) <= 105:
-                qs[f['end']] = f['val']
-        ends = sorted(qs)[-4:]
-        if len(ends) == 4 and days(ends[0], ends[-1]) <= 300:
-            t = {'val': sum(qs[e] for e in ends), 'end': ends[-1]}
+    """주당 배당 12개월 합: 최근 4개 분기 값을 더함(4분기는 연간 − 9개월). 안 되면 누적값 방식.
+    최근 공시와 120일 넘게 차이 나면 버림(배당을 끊었거나 태그를 바꾼 경우)."""
+    flows = [f for f in lst if f.get('start')]
+    t = None
+    if flows:
+        last = max(f['end'] for f in flows)
+        picked = []
+        for e in sorted({f['end'] for f in flows}, reverse=True):
+            if days(e, last) > 330:
+                break
+            if all(abs(days(e, p)) >= 60 for p in picked):
+                picked.append(e)
+        if len(picked) >= 4:
+            vals = [quarter_value(lst, e) for e in picked[:4]]
+            if all(v is not None for v in vals):
+                t = {'val': sum(vals), 'end': last}
+        if t is None:
+            t = flow_ttm(lst)
     if not t or abs(days(t['end'], latest_end)) > 120:
         return None
     return t
@@ -201,6 +209,15 @@ def build_row(ticker, cik, facts):
         notes.append('영업이익 태그 없음')
     if not debt:
         notes.append('차입금 태그 없음')
+    split = False
+    if eps_t and ni_t and sh and sh['now']:
+        ni_ps = ni_t['val'] / sh['now']
+        if ni_ps and abs(eps_t['val'] / ni_ps - 1) > 0.3:   # 분할 전후 주당 값이 섞인 경우
+            split = True
+            eps_t = {'val': ni_ps, 'end': eps_t['end']}
+            notes.append('주식 분할 의심: EPS=순이익÷주식 수, 배당은 야후 값 사용')
+    if split:
+        dps_t = None
     if eps_t and div != 1:
         eps_t = {'val': eps_t['val'] / div, 'end': eps_t['end']}
     shares = {'now': sh['now'] * div, 'prev': sh['prev'] * div if sh['prev'] else ''} if sh else None
