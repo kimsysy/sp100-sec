@@ -62,8 +62,41 @@ def estimates(tickers, sec_dps):
     return rows
 
 
+PRICE_HEADERS = ['티커', '전일 종가', '종가 날짜', '1년 전 종가', '1년 전 날짜', '갱신 시각']
+
+
+def prices(tickers):
+    """주가는 yf.download 한 번으로 묶어서 받음(종목별 호출보다 빠르고 차단 위험이 적음).
+    종가는 분할만 반영한 값(배당 미반영) = GOOGLEFINANCE 'close'와 같은 기준."""
+    import datetime as dt
+    import yfinance as yf
+    ymap = {t: YF_ALIAS.get(t, t) for t in tickers}
+    data = yf.download(list(ymap.values()), period='400d', interval='1d', auto_adjust=False,
+                       progress=False, threads=True)
+    close = data['Close']
+    rows = []
+    for t, y in ymap.items():
+        try:
+            s = close[y].dropna()
+        except KeyError:
+            s = None
+        if s is None or s.empty:
+            rows.append([t, '', '', '', '', now_str()])
+            continue
+        last_d = s.index[-1].date()
+        past = s[s.index.date <= last_d - dt.timedelta(days=365)]
+        rows.append([t, round(float(s.iloc[-1]), 4), last_d.isoformat(),
+                     round(float(past.iloc[-1]), 4) if len(past) else '',
+                     past.index[-1].date().isoformat() if len(past) else '', now_str()])
+    return rows
+
+
 def main():
     tickers = [l.strip() for l in open(ROOT / 'tickers.txt') if l.strip()]
+    try:
+        write_csv(ROOT / 'data' / 'price.csv', PRICE_HEADERS, prices(tickers))
+    except Exception as e:   # 실패하면 이전 파일을 그대로 두고, 시트는 날짜가 오래되면 GOOGLEFINANCE로 넘어감
+        print('주가 수집 실패:', e)
     sec_rows = collect(tickers, EMAIL)
     write_csv(ROOT / 'data' / 'sec.csv', HEADERS, sec_rows)
     est_rows = estimates(tickers, {r[0]: r[20] for r in sec_rows})

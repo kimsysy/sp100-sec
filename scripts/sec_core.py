@@ -5,7 +5,7 @@ HEADERS = ['티커', 'CIK', '최근 분기말', '공시 종류', '공시일',
   'TTM 매출', 'TTM 영업이익', 'TTM 순이익', 'TTM 희석 EPS',
   '최근 분기 매출', '전년 동기 매출', '희석 주식 수(최근 분기)', '희석 주식 수(1년 전)',
   '자기자본', '현금+단기투자', '총차입금', 'TTM 영업현금흐름', 'TTM 설비투자',
-  '갱신 시각', '메모', 'TTM 주당 배당']
+  '갱신 시각', '메모', 'TTM 주당 배당', 'SIC', '금융 구분']
 
 # 같은 항목을 회사마다 다른 태그로 공시하므로 후보를 여러 개 둠(가장 최근 기간이 있는 태그 사용)
 TAGS = {
@@ -180,7 +180,25 @@ def blank_row(t, memo):
     r[0], r[18], r[19] = t, now_str(), memo
     return r
 
-def build_row(ticker, cik, facts):
+def classify(sic, facts):
+    """SEC 산업분류(SIC)와 예금 계정으로 은행·보험 판별. 이 회사들은 순현금·EV·P/FCF가 의미 없음.
+    60xx 예금기관 → 은행, 63xx 보험사 → 보험, 61xx·62xx(카드·증권)는 예금 계정이 있으면 은행형."""
+    try:
+        code = int(sic)
+    except (TypeError, ValueError):
+        return ''
+    if 6000 <= code <= 6099:
+        return '은행'
+    if 6300 <= code <= 6399:
+        return '보험'
+    if 6100 <= code <= 6299:
+        dep = instant_latest(pick_series(facts, ['Deposits'], 'USD'))
+        if dep and dep['val'] > 0:
+            return '은행'
+    return '일반'
+
+
+def build_row(ticker, cik, facts, sic=''):
     div = PER_SHARE_DIVISOR.get(ticker, 1)
     notes = []
     ps = lambda k, unit='USD': pick_series(facts, TAGS[k], unit)
@@ -241,6 +259,7 @@ def build_row(ticker, cik, facts):
         debt['val'] + (cp['val'] if cp else 0) if debt else '',
         v(ocf_t), v(cap_t), now_str(), '; '.join(notes),
         dps_t['val'] / div if dps_t else '',
+        sic, classify(sic, facts),
     ]
 
 
@@ -286,9 +305,13 @@ def collect(tickers, email, log=print):
             if not cik:
                 raise RuntimeError('SEC 티커 목록에 없음')
             facts = fetch_json(s, f'https://data.sec.gov/api/xbrl/companyfacts/CIK{int(cik):010d}.json')
+            try:
+                sic = fetch_json(s, f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json').get('sic', '')
+            except Exception:
+                sic = ''
             for old in PREDECESSOR_CIK.get(t, []):
                 merge_facts(facts, fetch_json(s, f'https://data.sec.gov/api/xbrl/companyfacts/CIK{old:010d}.json'))
-            row = build_row(t, cik, facts)
+            row = build_row(t, cik, facts, sic)
             if PREDECESSOR_CIK.get(t):
                 row[19] = '; '.join(x for x in [row[19], '이전 CIK ' + ','.join(map(str, PREDECESSOR_CIK[t])) + ' 합산'] if x)
         except Exception as e:
