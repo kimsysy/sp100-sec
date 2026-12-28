@@ -23,6 +23,7 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import sec_core as sc  # noqa: E402
+import valuation  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'data' / 'v2'
@@ -321,9 +322,12 @@ COLS = ['순위', '티커', '회사', '섹터', '전일 종가', '1일 등락', 
         '매출 성장(분기)', '추정/공시 EPS', '주식 수 1년 증감',
         # 가격 멀티플: 얼마나 싼가
         'PER', '섹터 대비 PER', '포워드 PER', 'P/S', 'P/B', 'P/FCF', 'EV/매출', 'EV/FCF',
+        # 기계적 적정가 (S&P 500만, valuation.py)
+        '평가 방법', 'Bear 적정가', 'Base 적정가', 'Bull 적정가', 'Base 대비 상승여력', '안전마진',
+        '매수 희망가', '희망가까지', '시장 기대 성장률', '비교 그룹', '비교 수',
         # 기대·주가
         '목표주가', '목표가 괴리율', '배당수익률', '1년 수익률', '52주 고점 대비',
-        '공시 기준', '확인', '메모', '섹터 기준', '금융 구분', 'S&P100', 'S&P500', '종가 날짜']
+        '공시 기준', '공시일', '확인', '메모', '섹터 기준', '금융 구분', 'S&P100', 'S&P500', '종가 날짜']
 
 
 def div(a, b):
@@ -409,6 +413,10 @@ def compute(m, fund, px, est):
         '공시 기준': fund[2] if fund and fund[2] else '',
         '확인': '⚠' if warn else '', '메모': '; '.join(x for x in memo if x),
         '금융 구분': cls, '종가 날짜': px.get('date', '') if px else '',
+        '공시일': fund[4] if fund and len(fund) > 4 else '',
+        # 적정가 계산용(표에는 안 나감)
+        '_eps': eps, '_fwd': fwd, '_rev': rev, '_eq': eq, '_ni': ni, '_fcf': fcf if not fin else None,
+        '_netcash': netcash, '_mcap': mcap,
     }
 
 
@@ -446,13 +454,14 @@ def main():
     spy, spy_asof = spy_holdings()
     status['SPY 보유 종목'] = f'{len(spy)}개 ({spy_asof})'
     log('SPY', len(spy), spy_asof)
-    gics, wiki_cik, wiki_name = {}, {}, {}
+    gics, wiki_cik, wiki_name, wiki_sub = {}, {}, {}, {}
     try:
         df = wiki_table('https://en.wikipedia.org/wiki/List_of_S%26P_500_companies')
         for _, r in df.iterrows():
             t = norm(r['Symbol'])
             gics[t] = GICS_KO.get(str(r.get('GICS Sector')), '')
             wiki_name[t] = str(r.get('Security') or '')
+            wiki_sub[t] = str(r.get('GICS Sub-Industry') or '')
             if num(r.get('CIK')):
                 wiki_cik[t] = int(r['CIK'])
         status['GICS 섹터'] = f'위키백과 {len(gics)}개'
@@ -538,7 +547,8 @@ def main():
                   else SECTOR_OVERRIDE.get(m['ticker']) or sic_sector(c.get('sic'), m['name']))
         r.update({'티커': m['ticker'], '회사': short_name(m['name']), '섹터': sector,
                   '섹터 기준': 'GICS' if m['sp500'] and gics.get(m['ticker']) else ('수동' if m['ticker'] in SECTOR_OVERRIDE else 'SIC 추정'),
-                  'S&P100': 'Y' if m['ticker'] in sp100 else '', 'S&P500': 'Y' if m['sp500'] else ''})
+                  'S&P100': 'Y' if m['ticker'] in sp100 else '', 'S&P500': 'Y' if m['sp500'] else '',
+                  '_subind': wiki_sub.get(m['ticker'], '') if m['sp500'] else ''})
         rows.append(r)
     rows.sort(key=lambda r: -(r['시가총액($십억)'] or 0))
     for i, r in enumerate(rows, 1):
@@ -562,6 +572,8 @@ def main():
         mroe = med.get((r['섹터'], 'ROE'))
         r['섹터 대비 ROE'] = r['ROE'] - mroe if r['ROE'] is not None and mroe is not None else None   # %p 차이
 
+    valuation.apply(rows)
+    status['기계적 적정가'] = f"{sum(1 for r in rows if r.get('Base 적정가'))}/{sum(1 for r in rows if r['S&P500'])}개"
     table = lambda rs: [[fmt(r.get(c)) for c in COLS] for r in rs]
     write_csv(OUT / 'top2000.csv', COLS, table(rows))
     write_csv(OUT / 'sp500.csv', COLS, table([r for r in rows if r['S&P500']]))
