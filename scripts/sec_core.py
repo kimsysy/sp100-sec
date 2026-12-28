@@ -11,7 +11,9 @@ HEADERS = ['티커', 'CIK', '최근 분기말', '공시 종류', '공시일',
 TAGS = {
   'revenue': ['Revenues', 'RevenueFromContractWithCustomerExcludingAssessedTax',
     'RevenueFromContractWithCustomerIncludingAssessedTax', 'SalesRevenueNet',
-    'RevenuesNetOfInterestExpense'],
+    'RevenuesNetOfInterestExpense', 'RegulatedAndUnregulatedOperatingRevenue', 'ElectricUtilityRevenue',
+    'RegulatedOperatingRevenue', 'OperatingLeasesIncomeStatementLeaseRevenue', 'RealEstateRevenueNet',
+    'RevenueFromContractWithCustomerProductAndServiceExcludingAssessedTax'],
   'opInc': ['OperatingIncomeLoss'],
   'netInc': ['NetIncomeLoss', 'NetIncomeLossAvailableToCommonStockholdersBasic', 'ProfitLoss'],
   'eps': ['EarningsPerShareDiluted', 'EarningsPerShareBasicAndDiluted', 'EarningsPerShareBasic'],
@@ -218,6 +220,11 @@ def build_row(ticker, cik, facts, sic='', recent_split=False):
     notes = []
     ps = lambda k, unit='USD': pick_series(facts, TAGS[k], unit)
     rev = ps('revenue')
+    lr, ln = latest_filing(rev), latest_filing(ps('netInc'))
+    if lr and ln and days(lr['end'], ln['end']) > 100:
+        # 매출 태그만 몇 년 전에 멈춘 회사(유틸리티·리츠·일부 은행). 오래된 매출로 계산하지 않음
+        notes.append(f"매출 태그가 오래됨({lr['end']}까지)")
+        rev = []
     latest = latest_filing(rev if rev else ps('netInc'))
     if not latest:
         return blank_row(ticker, '매출·순이익 공시를 찾지 못함')

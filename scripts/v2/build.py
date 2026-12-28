@@ -253,6 +253,8 @@ def refresh_fundamentals(s, members, cache, prices):
             todo.append((0, m))                          # 처음 보는 회사
         elif m['cik'] in fresh and c.get('checked', '') < today:
             todo.append((1, m))                          # 최근 새 공시
+        elif c.get('checked', '') < today and (c.get('row') or ['', '', ''])[2] < (dt.date.today() - dt.timedelta(days=150)).isoformat():
+            todo.append((1, m))                          # 최근 분기가 너무 오래됨 → 태그 보강 후 다시 확인
         elif c.get('checked', '') < (dt.date.today() - dt.timedelta(days=45)).isoformat():
             todo.append((2, m))                          # 45일 넘게 확인 안 함(안전장치)
     todo.sort(key=lambda x: (x[0], x[1]['rank']))
@@ -381,7 +383,9 @@ def compute(m, fund, px, est):
     d_ps = dps if dps and dps > 0 else y_rate
     fwd = num(est.get('forwardEps'))
     tgt = num(est.get('targetMeanPrice'))
-    warn = any(k in ' '.join(memo) for k in ('분할', '단위', '이전 CIK', 'EPS는 야후', '표지 값', '차이 큼')) or bool(check)
+    if fund and fund[2] and fund[2] < (dt.date.today() - dt.timedelta(days=150)).isoformat():
+        memo.append(f'최근 분기 실적이 오래됨({fund[2]})')
+    warn = any(k in ' '.join(memo) for k in ('분할', '단위', '이전 CIK', 'EPS는 야후', '표지 값', '차이 큼', '오래됨')) or bool(check)
     if check:
         memo.append(check)
     return {

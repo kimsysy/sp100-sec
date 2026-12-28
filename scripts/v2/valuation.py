@@ -3,10 +3,11 @@
 규칙
 1) 평가 방법: 은행·보험·리츠 → P/B, 흑자 → 포워드 PER, 적자 → EV/매출,
    흑자이면서 매출 성장 25% 이상 → PER과 EV/매출의 평균
-2) 비교 그룹: 같은 GICS 세부 업종 → 부족하면(5곳 미만) GICS 섹터 → 그래도 부족하면 S&P 500 전체
+2) 비교 그룹: 같은 GICS 세부 업종(8곳 이상일 때)과 GICS 섹터, 두 그룹으로 각각 계산해 평균
+   (세부 업종이 적으면 섹터만). 한 그룹만 쓰면 애플처럼 업종 안에서 혼자 튀는 회사가 극단값이 나와서.
 3) Bear/Base/Bull: 비교 그룹 배수 분포에서 회사의 체질(성장·이익률·ROE) 순위에 맞는 위치를 고름.
    체질이 그룹 중간이면 Base = 중앙값, 상위권이면 더 높은 배수(최대 상위 25% 지점)
-   Bear = Base 위치 − 25%p, Bull = Base 위치 + 25%p
+   Bear = Base 위치 − 25%p(최저 15%), Bull = Base 위치 + 25%p(최고 85%)
 4) 안전마진: 방법별 기본값 + 그룹 배수가 넓게 퍼져 있으면(평가가 불확실하면) 더함
 5) 시장 기대 성장률: 지금 EV가 맞으려면 잉여현금흐름이 10년간 매년 몇 % 늘어야 하는지
    (할인율 9%, 10년 뒤 영구성장 3%)
@@ -83,43 +84,52 @@ SCORE_KEYS = {'PER': ['매출 성장(분기)', '영업이익률'], 'EV/매출': 
               'P/B': ['ROE']}
 
 
-def peer_set(rows, r, mkey):
+def peer_groups(rows, r, mkey):
+    """세부 업종(8곳 이상)과 섹터(5곳 이상) 두 그룹. 둘 다 있으면 두 결과를 평균."""
     ok = lambda x: x.get(mkey) is not None and 0 < x[mkey] < (150 if mkey == '포워드 PER' else 100)
-    for label, same in ((r.get('_subind'), lambda x: x.get('_subind') == r.get('_subind')),
-                        (r['섹터'], lambda x: x['섹터'] == r['섹터']),
-                        ('S&P 500 전체', lambda x: True)):
-        if not label:
-            continue
-        grp = [x for x in rows if same(x) and ok(x)]
-        if len(grp) >= 5:
-            return label, grp
-    return None, []
+    out = []
+    if r.get('_subind'):
+        g = [x for x in rows if x.get('_subind') == r['_subind'] and ok(x)]
+        if len(g) >= 8:
+            out.append((r['_subind'], g))
+    g = [x for x in rows if x['섹터'] == r['섹터'] and ok(x)]
+    if len(g) >= 5:
+        out.append((r['섹터'], g))
+    if not out:
+        out.append(('S&P 500 전체', [x for x in rows if ok(x)]))
+    return out
 
 
-def fair_prices(rows, r, single):
-    """single: 'PER' | 'EV/매출' | 'P/B' 한 가지 방법으로 Bear/Base/Bull 주가."""
+def one_group(r, grp, single):
     mkey = MULT_KEY[single]
-    label, grp = peer_set(rows, r, mkey)
-    if not grp:
-        return None
     mults = [x[mkey] for x in grp]
     ps = [pct_rank([x[k] for x in grp if x.get(k) is not None], r.get(k)) for k in SCORE_KEYS[single]]
     ps = [p for p in ps if p is not None]
     p = sum(ps) / len(ps) if ps else 0.5
     qb = min(max(p, 0.25), 0.75)
-    q = {'Bear': max(qb - 0.25, 0.10), 'Base': qb, 'Bull': min(qb + 0.25, 0.90)}
-    price, shares = r['전일 종가'], r['_shares']
-    out = {}
+    q = {'Bear': max(qb - 0.25, 0.15), 'Base': qb, 'Bull': min(qb + 0.25, 0.85)}
+    shares, out = r['_shares'], {}
     for k, qq in q.items():
         m = quantile(mults, qq)
         if single == 'PER':
             out[k] = m * r['_fwd']
         elif single == 'EV/매출':
-            ev = m * r['_rev']
-            out[k] = (ev + (r['_netcash'] or 0)) / shares if shares else None
+            out[k] = (m * r['_rev'] + (r['_netcash'] or 0)) / shares if shares else None
         else:
             out[k] = m * r['_eq'] / shares if shares else None
-    out['group'], out['n'] = label, len(grp)
+    return out
+
+
+def fair_prices(rows, r, single):
+    """single: 'PER' | 'EV/매출' | 'P/B' 한 가지 방법으로 Bear/Base/Bull 주가."""
+    groups = peer_groups(rows, r, MULT_KEY[single])
+    res = [one_group(r, g, single) for _, g in groups]
+    res = [x for x in res if all(x.get(k) is not None for k in ('Bear', 'Base', 'Bull'))]
+    if not res:
+        return None
+    out = {k: sum(x[k] for x in res) / len(res) for k in ('Bear', 'Base', 'Bull')}
+    out['group'] = ' + '.join(lbl for lbl, _ in groups)
+    out['n'] = sum(len(g) for _, g in groups)
     return out
 
 
